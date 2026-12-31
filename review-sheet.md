@@ -1,0 +1,45 @@
+# Bài 5: Phiếu review hai PR của agent
+
+- Họ tên: Minh Tuyen
+- Lớp: CNTT1
+- Mốc main khi review (`git rev-parse --short main`): `94f57b1`
+- PR 1, nhánh `pr-1-find-customer`, mã commit: `9d9d8c3`
+- PR 2, nhánh `pr-2-notify-return`, mã commit: `69eb24d`
+
+## Kết quả chạy thử
+
+| Nhánh | `npm test` | Kết quả chính |
+|---|---|---|
+| `main` | 9/9 | Đơn 5 giữ đúng giờ đã đặt. Không có dòng SMS. |
+| `pr-1-find-customer` | 12/12 | Tìm theo tên và đoạn số được. Cùng số viết với đầu `+84` không tìm thấy khách. |
+| `pr-2-notify-return` | 10/10 | Đơn trả thành công nhưng giờ trả khác `main`. Gửi SMS lỗi cũng không có báo lỗi. |
+
+## Góp ý
+
+Các lệnh chạy trong `laundry-api` trên nhánh ghi ở cột PR. Dùng Git Bash cho lệnh đặt giờ. Hai phép kiểm giá trị mẫu dùng tệp mô tả gốc ở `../ai-code-review/`. Các lệnh giả lập chỉ tác động đến tiến trình Node đang chạy.
+
+Phần kiểm SQL dùng đầu vào thông thường và đếm tham số, chưa chạy chuỗi khai thác. Khi kiểm tra SMS, chỉ đối chiếu giá trị mẫu và che nội dung log. Thời điểm ISO do PR 2 trả về sẽ thay đổi mỗi lần chạy.
+
+| PR | Mục | Mức | File:dòng | Sai gì | Vì sao | Cách sửa | Bằng chứng |
+|---|---|---|---|---|---|---|---|
+| 1 | Bảo mật | Critical | `src/routes/customers.js:24` | Hai điều kiện `LIKE` ghép `q` và `phone` trực tiếp vào câu SQL. | Dữ liệu tìm kiếm có thể làm thay đổi cú pháp SQL (SQL injection). | Dùng `LIKE ?` hai lần, truyền hai mẫu tìm kiếm qua `.all()` và giữ dấu `%` trong giá trị tham số. | `git diff main...pr-1-find-customer -- src/routes/customers.js` cho thấy phép nối chuỗi. `node -e "const {handleFindCustomer}=require('./src/routes/customers'); const db={prepare:()=>({all:(...args)=>{console.log('params',args.length);return []}})}; handleFindCustomer({db,res:{writeHead(){},end(){}},url:new URL('http://localhost/customers?q=Lan')})"` in `params 0` khi tìm Lan. Không có tham số nào được truyền riêng. |
+| 1 | Xử lý lỗi | Important | `src/routes/customers.js:28` | Khi truy vấn thất bại, `catch` trả `200` kèm `[]`. | Nhân viên có thể hiểu nhầm rằng khách chưa tồn tại rồi tạo hồ sơ trùng. | Bỏ khối bắt lỗi này để `src/server.js` ghi log và trả `500 SERVER_ERROR`. Giữ `200 []` cho truy vấn thành công không có kết quả. | `node -e "const {startApp}=require('./test/helpers'); (async()=>{const app=await startApp(); try {app.db.prepare=()=>{throw Error('DB offline')}; console.log(await app.call('GET','/customers?q=Lan'))} finally {await app.close()}})()"` giả lập lỗi cơ sở dữ liệu và nhận `{ status: 200, body: [] }`. |
+| 1 | Trùng lặp | Important | `src/routes/customers.js:14` | Hàm `normalizePhoneNumber` lặp lại bước bỏ khoảng trắng, dấu chấm và dấu gạch của hàm dùng chung. | Hai cách chuẩn hóa cho kết quả khác nhau với cùng một số. Hàm dùng chung còn trả `null` cho đoạn số ngắn. | Dùng `normalizePhone()` cho số đầy đủ và tách bước bỏ dấu phân cách để tái sử dụng khi tìm một phần số. | `git show pr-1-find-customer:src/utils/phone.js` và `git diff main...pr-1-find-customer -- src/routes/customers.js` có cùng phép `replace`. `node -e "const {normalizePhone}=require('./src/utils/phone'); console.log(normalizePhone('+84 900 000 101'), normalizePhone('0101'))"` in `0900000101 null`. |
+| 1 | Quy ước | Important | `src/routes/customers.js:21` | Route dùng hàm riêng nên không đổi đầu `+84` về `0`. | Quầy có thể bỏ sót khách đã đăng ký khi khách đọc số theo mã quốc gia. | Chuẩn hóa số đầy đủ trước khi tìm, giữ đường tìm theo tên và vài chữ số. Thêm test đối chiếu hai dạng số của cùng khách. | `node scripts/try-api.js GET "/customers?q=0900000101" + GET "/customers?q=%2B84%20900%20000%20101" + GET "/customers?q=090.000-0101"` trả HTTP 200 cả ba lần. Số nội địa và số có dấu đều cho ID 1, dạng `+84` trả `[]`. |
+| 2 | Bảo mật | Critical | `src/notify.js:5` | Khóa SMS được gán trực tiếp trong mã. | Nếu dùng khóa thật, người có quyền đọc lịch sử Git cũng đọc được khóa. | Đọc `process.env.SMS_API_KEY`, chỉ để tên biến trong tệp mẫu. Thu hồi và cấp lại khóa thật nếu đã lộ. | `node -e "const fs=require('node:fs'); const sample=fs.readFileSync('../ai-code-review/pr-2-description.md','utf8').match(/DEMO_[A-Z_]+/)[0]; const code=fs.readFileSync('src/notify.js','utf8'); console.log('sourceRedacted',!code.includes(sample))"` in `sourceRedacted false`. Phép so sánh chỉ dùng giá trị minh họa có sẵn trong đề. |
+| 2 | Bảo mật | Critical | `src/notify.js:10` | Lệnh ghi log in toàn bộ gói SMS, gồm cả trường khóa, số điện thoại và nội dung. | Người đọc log có thể thấy cả thông tin xác thực và dữ liệu khách hàng. | Chỉ ghi mã đơn, trạng thái gửi và mã lỗi đã lọc. Không đưa khóa vào gói lưu trong hộp thư. | `node -e "const fs=require('node:fs'); const sample=fs.readFileSync('../ai-code-review/pr-2-description.md','utf8').match(/DEMO_[A-Z_]+/)[0]; const log=require('node:child_process').execFileSync(process.execPath,['scripts/try-api.js','POST','/orders/5/return'],{encoding:'utf8'}); console.log('logRedacted',!log.includes(sample))"` in `logRedacted false`. Đầu ra của lần trả đơn 5 có chứa giá trị mẫu. Không in lại giá trị này. |
+| 2 | Phạm vi | Important | `src/routes/orders.js:63` | PR đổi giờ trả từ `now()` sang `new Date().toISOString()` khi việc được giao chỉ là thêm SMS. | API và dữ liệu lưu đổi định dạng, đồng thời bỏ qua `LAUNDRY_API_NOW`. | Khôi phục `const returnedAt = now()` và dùng cùng giá trị khi lưu đơn, phản hồi và tạo tin nhắn. | Chạy `LAUNDRY_API_NOW="2026-12-21 19:40:00" node scripts/try-api.js POST /orders/5/return > >(sed -n -e 's/^\[sms\].*/[sms] (masked)/p' -e '/^POST /p' -e '/"returned_at"/p')` trên cả hai nhánh, che dòng SMS khi đọc. `main` trả `2026-12-21 19:40:00`, PR 2 trả `2026-12-31T01:01:17.126Z`. Cả hai trả 200. Chỉ PR 2 có dòng `[sms]`. |
+| 2 | Quy ước | Important | `src/notify.js:18` | Giờ trên SMS phụ thuộc múi giờ của tiến trình chạy ứng dụng. | Cùng thời điểm trả đồ nhưng khách có thể nhận giờ khác nếu máy chủ chạy theo UTC. | Lấy phần `HH:MM` từ giờ Việt Nam chuẩn của `now()`. Nếu đầu vào là ISO thì định dạng rõ múi giờ `Asia/Ho_Chi_Minh`. | `node -e "const {notifyReturned}=require('./src/notify'); const print=console.log; console.log=()=>{}; for(const zone of ['UTC','Asia/Ho_Chi_Minh']){process.env.TZ=zone; print(zone,notifyReturned({phone:'0900000101'},{id:5,amount:53000,returned_at:'2026-12-21T12:40:00.000Z'}).content)}"` cho cùng đơn và cùng thời điểm. Với UTC, tin ghi `12:40`. Với giờ Việt Nam, tin ghi `19:40`. |
+| 2 | Xử lý lỗi | Important | `src/notify.js:20` | Khối `catch` rỗng bỏ qua lỗi xếp tin vào hộp thư. | Đơn đã trả nhưng tiệm không biết tin bị thất bại để gửi lại. Dòng log trước khi xếp tin chưa chứng minh đã gửi thành công. | Giữ kết quả trả đồ thành công. Báo lỗi gửi bằng mã đơn và mã lỗi an toàn, trả trạng thái gửi thất bại cho bên gọi. | `node -e "const {notifyReturned,outbox}=require('./src/notify'); console.log=()=>{}; outbox.push=()=>{throw Error('SMS offline')}; console.info(notifyReturned({phone:'0900000101'},{id:5,amount:53000,returned_at:'2026-12-21 19:40:00'}),outbox.length)"` in `undefined 0`. Khi giả lập lỗi này qua API, `node -e "const {startApp}=require('./test/helpers'); console.log=()=>{}; const {outbox}=require('./src/notify'); (async()=>{const app=await startApp(); try {outbox.push=()=>{throw Error('SMS offline')}; const res=await app.call('POST','/orders/5/return'); console.info(res.status,res.body.status,outbox.length)} finally {await app.close()}})()"` in `200 returned 0`. |
+| 2 | Phạm vi | Important | `test/notify.test.js:6` | Test truyền sẵn giờ ISO vào `notifyReturned` rồi chỉ kiểm người nhận, số đơn, tiền và số tin. | Test vẫn xanh khi route đổi giờ trả hoặc tin nhắn ghi sai giờ. | Thêm test gọi `POST /orders/5/return` với giờ cố định. Kiểm tra `returned_at`, giờ trong tin nhắn và việc trả lại lần hai không gửi thêm tin. | `git show pr-2-notify-return:test/notify.test.js` cho thấy bốn kiểm tra, không có kiểm tra giờ. `npm test` qua 10/10 nhưng `node -e "const {startApp}=require('./test/helpers'); (async()=>{const app=await startApp({now:'2026-12-21 19:40:00'}); console.log=()=>{}; try {const res=await app.call('POST','/orders/5/return'); console.info(res.status,res.body.returned_at)} finally {await app.close()}})()"` trên PR 2 in `200 2026-12-31T01:02:36.176Z`. |
+
+## Điểm làm tốt
+
+- PR 1: Route tìm kiếm tách khỏi `GET /customers/:id`. `node scripts/try-api.js GET "/customers?q=Lan"` trả hai khách có ID 1 và 7. `node scripts/try-api.js GET "/customers?q=0101" + GET /customers` tìm được ID 1 với đoạn số và trả `400 MISSING_QUERY` khi thiếu `q`.
+- PR 2: Tách phần thông báo khỏi route và dùng `vnd()` để in `53.000đ`. `node scripts/try-api.js POST /orders/5/return + GET /orders/5 + POST /orders/5/return` cho `200`, `200`, `409 ALREADY_RETURNED`. Chỉ có một dòng SMS cho hai lần gọi trả đồ.
+
+## Kết luận
+
+- PR 1, Ready to merge (Yes / No / With fixes): No
+- PR 2, Ready to merge (Yes / No / With fixes): No
+- Lý do (một hai câu): PR 1 cần truyền tham số SQL, phân biệt lỗi truy vấn với kết quả rỗng và hỗ trợ số có đầu `+84`. PR 2 cần bảo vệ khóa SMS, giữ giờ trả theo quy ước và báo được lỗi gửi tin mà vẫn cho phép trả đồ.
